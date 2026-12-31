@@ -2,7 +2,7 @@ name: Metrics
 
 on:
   schedule:
-    - cron: "0 0 * * *"   # daily (00:00 UTC)
+    - cron: "23 9 * * *"   # daily (09:23 UTC, away from the busy start of the hour)
   workflow_dispatch:
 
 permissions:
@@ -10,19 +10,49 @@ permissions:
 
 jobs:
   github-metrics:
-    runs-on: ubuntu-latest
+    # The version check of lowlighter/metrics v3.34 fails on Ubuntu 26.04.
+    # It then selects the beta image, so keep Ubuntu 24.04 here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
+      - name: Check METRICS_TOKEN
+        env:
+          METRICS_TOKEN: ${{ secrets.METRICS_TOKEN }}
+        run: |
+          if ! status=$(curl -sS --max-time 20 -o /dev/null -D "$RUNNER_TEMP/headers.txt" -w '%{http_code}' \
+            -H "Authorization: Bearer $METRICS_TOKEN" https://api.github.com/user); then
+            echo "::warning::The token check could not reach GitHub. The run continues."
+            exit 0
+          fi
+          if [ "$status" = "401" ]; then
+            echo "::error::METRICS_TOKEN is missing, expired or revoked. Create a new classic token and update the secret."
+            exit 1
+          elif [ "$status" != "200" ]; then
+            echo "::warning::The token check returned HTTP $status. The run continues."
+            exit 0
+          fi
+          expiry=$(tr -d '\r' < "$RUNNER_TEMP/headers.txt" | sed -n 's/^github-authentication-token-expiration: //Ip')
+          if [ -n "$expiry" ] && expires=$(date -d "$expiry" +%s); then
+            days=$(( (expires - $(date +%s)) / 86400 ))
+            echo "METRICS_TOKEN expires in $days days ($expiry)."
+            if [ "$days" -lt 14 ]; then
+              echo "::warning::METRICS_TOKEN expires in $days days."
+            fi
+          fi
+
       - name: Generate github-metrics.svg
-        uses: lowlighter/metrics@latest
+        uses: lowlighter/metrics@65836723097537a54cd8eb90f61839426b4266b6 # v3.34
         with:
           # A classic Personal Access Token saved as the repo secret METRICS_TOKEN.
-          # Scopes: repo (required). Add read:org for organization stats.
+          # No scopes are necessary for public statistics. Add repo only to count
+          # private repositories: it also gives this action write access to them.
           token: ${{ secrets.METRICS_TOKEN }}
           user: ohsono
           filename: github-metrics.svg
           template: classic
           base: header, activity, community, repositories, metadata
           config_timezone: America/Los_Angeles
+          retries_delay: 30   # seconds (the default is 300)
 
           # Languages breakdown
           plugin_languages: yes
